@@ -1073,8 +1073,14 @@
       if (!gps || !followGps.current) return;
       followGps.current = false;
       moveTo(gps);
-      if (gps.accuracy > 1500) toast(`Your device only knows your location roughly (about ${Math.round(gps.accuracy / 1000)} km). Turn on Windows location, or search your area.`, 'bad');
+      if (gps.accuracy > 1500) toast(`Your device only knows your location roughly (about ${Math.round(gps.accuracy / 1000)} km). Turn on GPS or precise location on your device, or search your area above.`, 'bad');
     }, [gps]);
+    // Say plainly why the map is sitting on the default area, instead of
+    // showing it with no explanation and waiting for a crosshair click.
+    const gpsNotice = gps ? null
+      : gpsStatus === 'unsupported' ? `This browser cannot share your location, so the map is showing ${HOME.name}. Search for your area above.`
+      : gpsStatus === 'blocked' ? `Location is off, so the map is showing ${HOME.name}. Allow location for this site in your browser settings and reload, or search for your area above.`
+      : null;
     const locate = () => {
       if (gps) { moveTo(gps); return; }
       if (gpsStatus === 'blocked') { toast('Location is blocked. Click the lock icon in the address bar, allow Location, then reload.', 'bad'); return; }
@@ -1109,6 +1115,7 @@
             <div style="flex:1;min-width:0"><${PlaceSearch} near=${center} onPick=${(p) => { followGps.current = false; moveTo(p); }} placeholder="Where are you going? Try Koramangala" /></div>
             <button class="iconbtn" title="Use my location" aria-label="Use my location" onClick=${locate}><${Icon} n="locate" /></button>
           </div>
+          ${gpsNotice ? html`<p class="note">${gpsNotice}</p>` : null}
           <div class="inline" style="justify-content:space-between">
             <div class="seg" style="flex:1">${[['all', 'All'], ['car', 'Car'], ['bike', 'Bike']].map(([k, t]) => html`<button aria-pressed=${vehicle === k} onClick=${() => setVehicle(k)}>${t}</button>`)}</div>
             <div class="seg" style="flex:1">${[['find', 'Find'], ['saved', 'Saved'], ['history', 'History']].map(([k, t]) => html`<button aria-pressed=${tab === k} onClick=${() => { setTab(k); setSel(null); }}>${t}</button>`)}</div>
