@@ -14,11 +14,17 @@
  *     held out of circulation, and it is never refunded.
  *   - Cash bookings are paid at the spot and cannot be booked more than an hour
  *     ahead, so they never attract the advance fee.
- *   - Cancel more than 30 minutes before the start: 70% of the spot fee back.
- *   - Cancel inside that last 30 minutes: 50%.
+ *   - Cancel more than an hour before the start: 70% of the spot fee back.
+ *   - Cancel inside that last hour: 50%.
  *   - Fail to arrive within 30 minutes of the start: 50%, and only if claimed.
  *   - Whatever is withheld settles like ordinary revenue — the owner takes
  *     their commission share, the platform takes its own.
+ *
+ * Those periods are the defaults of LATE_CANCEL_WINDOW_MINUTES and
+ * ARRIVAL_GRACE_MINUTES, declared below. This list said 30 minutes for the
+ * cancellation window long after the constant had moved to 60 — and a list
+ * like this is where the public policy gets read from, so change it whenever
+ * the constants change.
  */
 
 const CommissionService = require('./CommissionService');
@@ -145,8 +151,8 @@ function refundFor({ spotFee, advanceFee = 0, startTime, now, reason = 'finder_c
     tier = 'early_cancel';
     rate = EARLY_CANCEL_REFUND_RATE;
   } else {
-    // Inside the last half hour the owner has effectively committed the bay,
-    // so cancelling costs the same as not turning up.
+    // Inside LATE_CANCEL_WINDOW_MS of the start the owner has effectively
+    // committed the bay, so cancelling costs the same as not turning up.
     tier = 'late_cancel';
     rate = LATE_CANCEL_REFUND_RATE;
   }
