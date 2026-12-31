@@ -20,7 +20,7 @@
  * passes it, which is exactly why the field check exists.
  */
 const crypto = require('crypto');
-const cloudinary = require('cloudinary').v2;
+const cloudinary = require('../config/cloudinary');
 
 const prisma = require('../config/prisma');
 const logger = require('../utils/logger');

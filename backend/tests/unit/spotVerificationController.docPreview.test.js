@@ -39,11 +39,13 @@ jest.mock('../../src/services/notificationService', () => ({
 
 // Throwaway config, set before the controller is required. The real secret is
 // never involved and no request is made — only URL construction is tested.
-require('cloudinary').v2.config({
-  cloud_name: 'test-cloud',
-  api_key: '000000000000000',
-  api_secret: 'test-secret-not-a-real-one',
-});
+// Set through the environment and let src/config/cloudinary.js apply it, so
+// this exercises the application's own Cloudinary settings rather than a
+// second set written here that could drift away from them.
+process.env.CLOUDINARY_CLOUD_NAME = 'test-cloud';
+process.env.CLOUDINARY_API_KEY = '000000000000000';
+process.env.CLOUDINARY_API_SECRET = 'test-secret-not-a-real-one';
+require('../../src/config/cloudinary');
 
 const { signedDocUrls, PREVIEW_MAX_WIDTH } = require('../../src/controllers/spotVerificationController');
 

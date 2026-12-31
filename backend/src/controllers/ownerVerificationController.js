@@ -14,7 +14,7 @@
  * Nothing here has a test/mock shortcut: every check is a real Cashfree call.
  */
 const crypto = require('crypto');
-const cloudinary = require('cloudinary').v2;
+const cloudinary = require('../config/cloudinary');
 const prisma = require('../config/prisma');
 const logger = require('../utils/logger');
 const cf = require('../services/cashfreeVerification');
@@ -37,12 +37,6 @@ const { GOOD_NAME_MATCH, REVIEW_NAME_MATCH } = require('../services/nameMatch');
  */
 const { PROPERTY_DOC_TYPE_KEYS: DOC_TYPES } = require('../constants/propertyDocTypes');
 const { ownerApprovedMessage, driverVisibilityWhere } = require('../constants/spotVerification');
-
-cloudinary.config({
-  cloud_name: process.env.CLOUDINARY_CLOUD_NAME,
-  api_key: process.env.CLOUDINARY_API_KEY,
-  api_secret: process.env.CLOUDINARY_API_SECRET,
-});
 
 // ───────────────────────── helpers ─────────────────────────
 const ok = (res, data, message = '') => res.json({ success: true, message, data });
