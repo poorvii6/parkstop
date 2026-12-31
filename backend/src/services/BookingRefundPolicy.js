@@ -151,8 +151,8 @@ function refundFor({ spotFee, advanceFee = 0, startTime, now, reason = 'finder_c
     tier = 'early_cancel';
     rate = EARLY_CANCEL_REFUND_RATE;
   } else {
-    // Inside the last half hour the owner has effectively committed the bay,
-    // so cancelling costs the same as not turning up.
+    // Inside LATE_CANCEL_WINDOW_MS of the start the owner has effectively
+    // committed the bay, so cancelling costs the same as not turning up.
     tier = 'late_cancel';
     rate = LATE_CANCEL_REFUND_RATE;
   }
