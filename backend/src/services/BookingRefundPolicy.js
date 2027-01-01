@@ -49,6 +49,18 @@ const ADVANCE_FEE_OWNER_SHARE = num(process.env.ADVANCE_FEE_OWNER_SHARE, 0.5);
 /** How late a finder may arrive before the bay is released. */
 const GRACE_MS = num(process.env.ARRIVAL_GRACE_MINUTES, 30) * MINUTE_MS;
 
+/**
+ * How far past the booked end a finder may leave without being billed for it.
+ *
+ * Not the same thing as the arrival grace above, and not the same thing as the
+ * two-hour sweep that force-closes an abandoned session. This one is only
+ * about money: nobody should be charged for being four minutes late back to
+ * the car. Past it the whole overstay is billed, from the booked end and not
+ * from the end of the grace — the grace is forgiveness for being slightly
+ * late, not a free ten minutes everyone is entitled to.
+ */
+const OVERSTAY_BILLING_GRACE_MS = num(process.env.OVERSTAY_BILLING_GRACE_MINUTES, 10) * MINUTE_MS;
+
 /** Cancelling before this point in the run-up gets the higher refund. */
 const LATE_CANCEL_WINDOW_MS = num(process.env.LATE_CANCEL_WINDOW_MINUTES, 60) * MINUTE_MS;
 
@@ -247,6 +259,28 @@ function settlementFor({ spotFeeTotal, spotFeeWithheld, advanceFee = 0, location
 }
 
 /**
+ * The moment a session is billed to, which is not always the moment it ended.
+ *
+ * Leaving within OVERSTAY_BILLING_GRACE_MS of the booked end is billed as if
+ * the car left exactly on time. Leaving later is billed to the real time. A
+ * session that ends inside its booked window is billed to its real end too —
+ * finalChargeFor then treats what was prepaid as a floor, so leaving early
+ * does not reduce the charge.
+ *
+ * @param {Date|string|number} endTime     when the finder actually ended it
+ * @param {Date|string|number} bookedEnd   the booked end_time
+ * @returns {Date} the time to price the stay to
+ */
+function billableEndFor(endTime, bookedEnd) {
+  const end = new Date(endTime).getTime();
+  const booked = new Date(bookedEnd).getTime();
+  if (!Number.isFinite(end) || !Number.isFinite(booked)) return new Date(end);
+  const over = end - booked;
+  if (over > 0 && over <= OVERSTAY_BILLING_GRACE_MS) return new Date(booked);
+  return new Date(end);
+}
+
+/**
  * What to charge when a session ends.
  *
  * A prepaid booking is a floor, never a ceiling: leaving early does not earn a
@@ -312,6 +346,8 @@ function completionSplitFor({ spotFee, advanceFee = 0, locationType = 'urban' })
 }
 
 module.exports = {
+  OVERSTAY_BILLING_GRACE_MS,
+  billableEndFor,
   advanceFeeFor,
   validateLeadTime,
   refundFor,

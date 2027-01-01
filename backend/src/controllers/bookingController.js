@@ -5,6 +5,7 @@ const logger = require('../utils/logger');
 const { emitToUser } = require('../config/socket');
 const NotificationService = require('../services/notificationService');
 const PaymentService = require('../services/paymentService');
+const BookingRefundPolicy = require('../services/BookingRefundPolicy');
 const CommissionService = require('../services/CommissionService');
 const PayoutService = require('../services/payments/PayoutService');
 const BookingSettlementService = require('../services/payments/BookingSettlementService');
@@ -127,6 +128,21 @@ class BookingController {
         return res.status(403).json({
           success: false,
           message: 'Unauthorized to verify this booking'
+        });
+      }
+
+      // The bay is not given up until the money is in.
+      //
+      // Parking is paid for at booking now, so an unpaid booking reaching
+      // check-in means the payment did not go through. Letting it in anyway is
+      // how an owner ends up having sold two hours of their driveway and being
+      // credited nothing: settlement refuses to pay out a booking that was
+      // never paid, and the debt only ever lands back on the finder's wallet.
+      if (booking.payment_status !== 'paid') {
+        return res.status(402).json({
+          success: false,
+          code: 'PAYMENT_REQUIRED',
+          message: 'This booking has not been paid for yet. Ask the driver to pay in the ParkStop app, then check them in.'
         });
       }
 
@@ -261,7 +277,10 @@ class BookingController {
       }
 
       const bookingId = req.params.id;
-      const booking = await Booking.findById(bookingId);
+      // Reassigned below: stamping the end of the session re-reads the row, and
+      // the balance check must see the freshly priced figures, not the ones
+      // from before the meter stopped.
+      let booking = await Booking.findById(bookingId);
       if (!booking) {
         return res.status(404).json({ success: false, message: 'Booking not found' });
       }
@@ -288,10 +307,54 @@ class BookingController {
       const prisma = require('../config/prisma');
       let updated = booking;
 
+      // Stop the meter the FIRST time they ask to leave, and price it then.
+      //
+      // Two reasons it is stamped here rather than at completion. The finder
+      // must be quoted a figure that does not move while they are paying it —
+      // a total that crept up between the quote and the payment would leave a
+      // few rupees outstanding and bounce them back out of checkout. And the
+      // charge must not depend on how quickly the owner gets round to
+      // confirming. Re-asking later does not move it: the stamp is only taken
+      // when there isn't one.
+      if (booking.status === 'active' && !booking.actual_end_time) {
+        const endedAt = new Date();
+        const { hours, actualCharge } = await Booking.priceForStay(booking, endedAt);
+        const { total } = BookingRefundPolicy.finalChargeFor({
+          amountPaid: Number(booking.amount_paid) || 0,
+          actualCharge,
+          advanceFee: Number(booking.advance_fee) || 0
+        });
+        booking = await prisma.bookings.update({
+          where: { id: parseInt(bookingId) },
+          data: { actual_end_time: endedAt, total_price: total, hours, updated_at: endedAt },
+          include: { parking_spots: true }
+        });
+      }
+
+      // Settle up before the session closes.
+      //
+      // Inside the booked window, or within the overstay grace, this is zero
+      // and the driver goes straight through. Past the grace it is the
+      // overstay, and the app shows "Pay and end session" instead of "End
+      // session". The amount is already frozen by the stamp above, so paying
+      // it clears it.
+      const payer = booking.user_id
+        ? await prisma.users.findUnique({ where: { id: booking.user_id } })
+        : null;
+      const { total: amountDue } = PaymentService.computePayable(booking, payer);
+      if (amountDue > 0) {
+        return res.status(402).json({
+          success: false,
+          code: 'PAYMENT_REQUIRED',
+          amount_due: amountDue,
+          message: `Please pay \u20B9${amountDue} for the extra time before ending this session.`
+        });
+      }
+
       if (booking.status === 'active') {
         updated = await prisma.bookings.update({
           where: { id: parseInt(bookingId) },
-          data: { status: 'checkout_pending', actual_end_time: new Date(), updated_at: new Date() }
+          data: { status: 'checkout_pending', updated_at: new Date() }
         });
       } else if (booking.status !== 'checkout_pending') {
         return res.status(400).json({ success: false, message: 'Session cannot be checked out from its current state' });
