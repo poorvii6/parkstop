@@ -2,7 +2,7 @@
  * SessionPanels.tsx — the driver's screens after booking, moved out of
  * app/finder/index.tsx so that file stays manageable.
  *
- *   BookedPanel   booked, not yet checked in: PIN + "Navigate"
+ *   BookedPanel   booked, not yet checked in: pay, then PIN + "Navigate"
  *   PaymentPanel  session closed: what is owed, and the Pay button
  *   ReceiptPanel  paid
  *
@@ -26,11 +26,19 @@ const Row = ({ label, value, color = '#fff' }: { label: string; value: string; c
 
 /* ── Booked: waiting for the owner to check the driver in ───────────────── */
 
-export function BookedPanel({ spotTitle, slot, bookingId, otp, onNavigate, navigating = false, atSpot = false, distanceKm = null, onCancel, cancelling }: {
+export function BookedPanel({ spotTitle, slot, bookingId, otp, paid = false, amountToPay = 0, onPay, paying = false, onNavigate, navigating = false, atSpot = false, distanceKm = null, onCancel, cancelling }: {
   spotTitle?: string;
   slot: string;
   bookingId?: string;
   otp?: string;
+  /** True once the booking is paid. Until then the PIN will not check anybody in. */
+  paid?: boolean;
+  /** What is owed for the booking, in rupees. */
+  amountToPay?: number;
+  /** Opens the payment sheet for this booking. */
+  onPay?: () => void;
+  /** True while the payment sheet is opening or settling. */
+  paying?: boolean;
   /** Starts ParkStop's in-app navigation to the spot. Undefined when the spot's location is not known yet. */
   onNavigate?: () => void;
   /** True while the route is being fetched. */
@@ -53,14 +61,49 @@ export function BookedPanel({ spotTitle, slot, bookingId, otp, onNavigate, navig
         </View>
         <View style={{ flex: 1 }}>
           <Text style={{ color: '#fff', fontSize: 18, fontWeight: '900', letterSpacing: -0.3 }} numberOfLines={1}>{spotTitle || 'Parking spot'}</Text>
-          <Text style={{ color: '#94a3b8', fontSize: 12, fontWeight: '500', marginTop: 2 }}>Booked. Show this PIN to the owner when you arrive.</Text>
+          <Text style={{ color: '#94a3b8', fontSize: 12, fontWeight: '500', marginTop: 2 }}>
+            {paid ? 'Booked. Show this PIN to the owner when you arrive.' : 'Spot held. Pay now to get your check-in PIN.'}
+          </Text>
         </View>
       </View>
 
-      <View style={{ backgroundColor: 'rgba(16,185,129,0.06)', padding: 20, borderRadius: 24, alignItems: 'center', borderWidth: 1.5, borderColor: 'rgba(16,185,129,0.15)', marginBottom: 14 }}>
-        <Text style={{ fontSize: 10, color: '#10b981', fontWeight: '800', marginBottom: 8, textTransform: 'uppercase', letterSpacing: 2 }}>Check-in PIN</Text>
-        <Text selectable={true} style={{ fontSize: 44, fontWeight: '900', color: '#fff', letterSpacing: 10 }}>{otp}</Text>
-      </View>
+      {/* The PIN only works on a paid booking -- the server refuses check-in
+          otherwise -- so showing it before payment sends the driver to the
+          spot with a number that will be turned away at the gate. Until the
+          money is in, this block asks for it instead. */}
+      {paid ? (
+        <View style={{ backgroundColor: 'rgba(16,185,129,0.06)', padding: 20, borderRadius: 24, alignItems: 'center', borderWidth: 1.5, borderColor: 'rgba(16,185,129,0.15)', marginBottom: 14 }}>
+          <Text style={{ fontSize: 10, color: '#10b981', fontWeight: '800', marginBottom: 8, textTransform: 'uppercase', letterSpacing: 2 }}>Check-in PIN</Text>
+          <Text selectable={true} style={{ fontSize: 44, fontWeight: '900', color: '#fff', letterSpacing: 10 }}>{otp}</Text>
+        </View>
+      ) : (
+        <View style={{ backgroundColor: 'rgba(99,102,241,0.06)', padding: 20, borderRadius: 24, alignItems: 'center', borderWidth: 1.5, borderColor: 'rgba(99,102,241,0.18)', marginBottom: 14 }}>
+          <Text style={{ fontSize: 10, color: '#818cf8', fontWeight: '800', marginBottom: 8, textTransform: 'uppercase', letterSpacing: 2 }}>Amount to pay</Text>
+          <Text style={{ fontSize: 40, fontWeight: '900', color: '#fff', letterSpacing: -1 }}>{money(amountToPay)}</Text>
+          <Text style={{ color: '#94a3b8', fontSize: 12, fontWeight: '600', marginTop: 8, textAlign: 'center', lineHeight: 17 }}>
+            Your check-in PIN appears as soon as this is paid.
+          </Text>
+
+          <TouchableOpacity
+            activeOpacity={0.9}
+            disabled={!onPay || paying}
+            style={{ backgroundColor: '#6366f1', paddingVertical: 16, borderRadius: 18, alignItems: 'center', alignSelf: 'stretch', marginTop: 16, flexDirection: 'row', justifyContent: 'center', gap: 8, opacity: onPay && !paying ? 1 : 0.6 }}
+            onPress={() => {
+              if (!onPay || paying) return;
+              Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium);
+              onPay();
+            }}
+            accessibilityRole="button"
+          >
+            {paying
+              ? <ActivityIndicator size="small" color="#fff" />
+              : <Ionicons name="lock-closed" size={16} color="#fff" />}
+            <Text style={{ color: '#fff', fontSize: 16, fontWeight: '900' }}>
+              {paying ? 'Opening payment…' : `Pay ${money(amountToPay)}`}
+            </Text>
+          </TouchableOpacity>
+        </View>
+      )}
 
       <View style={{ flexDirection: 'row', gap: 10, marginBottom: 14 }}>
         <View style={{ flex: 1, backgroundColor: 'rgba(255,255,255,0.04)', padding: 12, borderRadius: 16, alignItems: 'center', borderWidth: 1, borderColor: 'rgba(255,255,255,0.06)' }}>
@@ -94,7 +137,12 @@ export function BookedPanel({ spotTitle, slot, bookingId, otp, onNavigate, navig
           is booked is wrong — it suggests something is happening while the
           driver still has a drive ahead. Until arrival, say what to do next;
           after arrival, show the wait. */}
-      {atSpot ? (
+      {!paid ? (
+        <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 8, paddingVertical: 12, backgroundColor: 'rgba(148,163,184,0.06)', borderRadius: 16, borderWidth: 1, borderColor: 'rgba(148,163,184,0.12)' }}>
+          <Ionicons name="time-outline" size={16} color="#94a3b8" />
+          <Text style={{ color: '#94a3b8', fontWeight: '700', fontSize: 13 }}>Pay to get your PIN</Text>
+        </View>
+      ) : atSpot ? (
         <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 10, paddingVertical: 12, backgroundColor: 'rgba(99,102,241,0.06)', borderRadius: 16, borderWidth: 1, borderColor: 'rgba(99,102,241,0.12)' }}>
           <ActivityIndicator size="small" color="#818cf8" />
           <Text style={{ color: '#818cf8', fontWeight: '700', fontSize: 13 }}>Waiting for the owner to check you in…</Text>

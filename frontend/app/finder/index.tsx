@@ -149,6 +149,14 @@ export default function FinderDashboard() {
     // Navigate button.
     if (b.slot_name) setSelectedSlot(b.slot_name);
     setStep('booking_confirm');
+    if (b.payment_status !== 'paid') {
+      apiClient.get(`/bookings/${b.id}/checkout-amount`)
+        .then(amt => {
+          const total = Number(amt?.data?.data?.total_amount || 0);
+          if (total > 0) setBookingDetails(prev => prev ? { ...prev, amountDue: total } : prev);
+        })
+        .catch(() => { /* falls back to the booked price until the sheet opens */ });
+    }
   };
 
   const [priceModalOpen, setPriceModalOpen] = useState(false);
@@ -220,6 +228,10 @@ export default function FinderDashboard() {
     basePrice?: number;
     arrears?: number;
     finalAmount?: number;
+    /** 'paid' once the money for this booking is in. The server refuses check-in without it. */
+    payment_status?: string;
+    /** What the server says is still owed, in rupees. Set from a 402 at checkout. */
+    amountDue?: number;
   } | null>(null);
   const [elapsedMinutes, setElapsedMinutes] = useState(0);
   const [hasLocationPermission, setHasLocationPermission] = useState(true);
@@ -1117,10 +1129,18 @@ export default function FinderDashboard() {
                 Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
                 setStep('active_parking');
                 clearInterval(pollInterval);
+              } else if (step === 'booking_confirm' && currentBooking.payment_status !== bookingDetails.payment_status) {
+                // A UPI payment can settle after the sheet has closed, and the
+                // webhook marks the booking paid server-side. Pick that up, so
+                // the PIN appears without the driver reopening the app.
+                setBookingDetails({ ...bookingDetails, ...currentBooking });
               } else if ((step === 'checkout_verification' || step === 'awaiting_owner') && currentBooking.status === 'completed') {
                 setBookingDetails({ ...bookingDetails, ...currentBooking });
                 Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
-                setStep('payment');
+                // Paid up front now, so a closed session goes straight to the
+                // receipt. The payment screen is only for older bookings that
+                // were taken before the money moved.
+                setStep(currentBooking.payment_status === 'paid' ? 'receipt' : 'payment');
                 clearInterval(pollInterval);
               }
             }
@@ -1259,6 +1279,47 @@ export default function FinderDashboard() {
     }
   };
 
+  // ── Ending the session ───────────────────────────────────────────────────
+  //
+  // One request does the whole job. The server stops the meter on the first
+  // call, prices the stay, and either lets the checkout through or refuses
+  // with what is still owed. So the driver taps once: if they are inside the
+  // ten-minute grace there is nothing to pay and the owner is notified, and
+  // if they have overstayed the refusal carries the figure and this screen
+  // turns into "Pay and end session".
+  //
+  // Asking the server for a price first and ending afterwards would quote a
+  // number that is already going stale, and the clock would still be running
+  // while the driver read it.
+  const endSession = async ({ silent = false }: { silent?: boolean } = {}) => {
+    if (!bookingDetails?.id) return;
+    setIsLoading(true);
+    try {
+      const res = await apiClient.post(`/bookings/${bookingDetails.id}/request-checkout`);
+      if (res.data?.success) {
+        Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
+        setBookingDetails(prev => prev ? { ...prev, ...res.data.data, amountDue: 0 } : prev);
+        setStep('awaiting_owner');
+      }
+    } catch (e: any) {
+      const due = Number(e?.response?.data?.amount_due || 0);
+      if (e?.response?.status === 402 && due > 0) {
+        // Overstayed. Show the bill rather than an error -- the driver has
+        // done nothing wrong, they just owe for the extra time.
+        Haptics.notificationAsync(Haptics.NotificationFeedbackType.Warning);
+        setBookingDetails(prev => prev ? { ...prev, amountDue: due, finalAmount: due } : prev);
+        setStep('checkout_verification');
+      } else if (!silent) {
+        Alert.alert('Could not end session', e?.response?.data?.message || 'Please try again.');
+      } else {
+        Alert.alert('Payment received', 'Your payment went through. Tap "End session" once more to finish.');
+        setStep('checkout_verification');
+      }
+    } finally {
+      setIsLoading(false);
+    }
+  };
+
   const handleRazorpaySuccess = async (data: {
     razorpay_payment_id: string;
     razorpay_order_id: string;
@@ -1279,8 +1340,21 @@ export default function FinderDashboard() {
         Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
         // Show the amount actually charged (the order is in paise).
         const paid = razorpayOrder ? razorpayOrder.amount / 100 : null;
-        if (paid) setBookingDetails(prev => prev ? { ...prev, finalAmount: paid } : prev);
-        setStep('receipt');
+
+        if (payPurpose.current === 'booking') {
+          // Paid at booking. The PIN is live now, so stay on the booked
+          // screen and let it show -- there is nothing to check out of yet.
+          setBookingDetails(prev => prev ? { ...prev, payment_status: 'paid', amountDue: 0 } : prev);
+          setStep('booking_confirm');
+        } else if (payPurpose.current === 'overstay') {
+          // Paid the overstay. The session is still open until the request
+          // goes in, so send it now -- the driver asked to leave, not to pay.
+          setBookingDetails(prev => prev ? { ...prev, payment_status: 'paid', amountDue: 0 } : prev);
+          await endSession({ silent: true });
+        } else {
+          if (paid) setBookingDetails(prev => prev ? { ...prev, finalAmount: paid } : prev);
+          setStep('receipt');
+        }
       } else {
         Alert.alert('Payment not confirmed', `${verification.message || 'We could not confirm this payment.'}\n\nIf money was deducted, do not pay again — it will be confirmed or refunded automatically. Payment ID: ${data.razorpay_payment_id}`);
       }
@@ -1314,8 +1388,16 @@ export default function FinderDashboard() {
   // later checks the payment against that exact order before marking it paid.
   const paymentInFlight = useRef(false);
 
-  const handleRazorpayPay = async () => {
+  // Which moment the open payment sheet belongs to. One sheet now serves
+  // three: the booking itself, an overstay at checkout, and an old session
+  // that closed unpaid. They each finish somewhere different, and the sheet
+  // cannot tell them apart on its own.
+  type PayPurpose = 'booking' | 'overstay' | 'final';
+  const payPurpose = useRef<PayPurpose>('final');
+
+  const handleRazorpayPay = async (purpose: PayPurpose = 'final') => {
     if (!bookingDetails?.id || paymentInFlight.current || isRazorpayVisible) return; // no double taps
+    payPurpose.current = purpose;
     paymentInFlight.current = true;
     setIsLoading(true);
     try {
@@ -1408,9 +1490,20 @@ export default function FinderDashboard() {
           checkoutOtp: res.data.data.checkout_otp,
           created_at: res.data.data.created_at || new Date().toISOString(),
           start_time: res.data.data.start_time || new Date().toISOString(),
-          payment_mode: 'online'
+          payment_mode: 'online',
+          payment_status: res.data.data.payment_status || 'pending',
+          amountDue: Number(res.data.data.total_price || 0)
         });
         setStep('booking_confirm');
+        // What the driver actually owes is the spot price plus the advance fee
+        // and anything carried over, which only the server adds up. Ask for
+        // that figure so the Pay button is not a rupee off the order.
+        apiClient.get(`/bookings/${res.data.data.id}/checkout-amount`)
+          .then(amt => {
+            const total = Number(amt?.data?.data?.total_amount || 0);
+            if (total > 0) setBookingDetails(prev => prev ? { ...prev, amountDue: total } : prev);
+          })
+          .catch(() => { /* the order is authoritative; the sheet shows the real figure */ });
       }
     } catch (e: any) { 
       const errMsg = e.response?.data?.message || 'Error';
@@ -2305,6 +2398,10 @@ export default function FinderDashboard() {
                       slot={(selectedSlot || (bookingDetails as any)?.slot_name || '').split('_').pop() || '—'}
                       bookingId={bookingDetails?.id}
                       otp={bookingDetails?.otp}
+                      paid={bookingDetails?.payment_status === 'paid'}
+                      amountToPay={Number(bookingDetails?.amountDue || bookingDetails?.totalPrice || 0)}
+                      onPay={() => handleRazorpayPay('booking')}
+                      paying={isLoading || isRazorpayVisible}
                       onNavigate={spot ? () => startNavigation({ lat: spot.lat, lng: spot.lng, title: spot.title }, true) : undefined}
                       navigating={nav.loading}
                       distanceKm={distanceKm}
@@ -2401,25 +2498,7 @@ export default function FinderDashboard() {
                             }
                           }
 
-                          if (!bookingDetails?.id) return;
-                          setIsLoading(true);
-                          try {
-                            // Fetch checkout amount first, then show checkout verification
-                            const amtRes = await apiClient.get(`/bookings/${bookingDetails.id}/checkout-amount`);
-                            if (amtRes.data?.success) {
-                              setBookingDetails(prev => prev ? {
-                                ...prev,
-                                basePrice: amtRes.data.data.base_price,
-                                arrears: amtRes.data.data.arrears || 0,
-                                finalAmount: amtRes.data.data.total_amount,
-                              } : prev);
-                            }
-                            setStep('checkout_verification');
-                          } catch (e: any) {
-                            Alert.alert('Error', e.response?.data?.message || 'Unable to fetch checkout details.');
-                          } finally {
-                            setIsLoading(false);
-                          }
+                          await endSession();
                         }}
                       >
                         <Text style={{ color: '#fff', fontSize: 16, fontWeight: '900' }}>End Session</Text>
@@ -2430,9 +2509,9 @@ export default function FinderDashboard() {
 
                 {step === 'checkout_verification' && (
                   <View style={{ paddingVertical: 10 }}>
-                    <Text style={{ color: '#fff', fontSize: 22, fontWeight: '900', marginBottom: 4, letterSpacing: -0.5 }}>Ready to Check Out</Text>
+                    <Text style={{ color: '#fff', fontSize: 22, fontWeight: '900', marginBottom: 4, letterSpacing: -0.5 }}>Extra time to pay</Text>
                     <Text style={{ color: '#94a3b8', fontSize: 13, marginBottom: 20, fontWeight: '500', lineHeight: 18 }}>
-                      Review your total, then request checkout — the spot owner confirms you've left, and your payment opens right after.
+                      You stayed past your booked time by more than 10 minutes. Pay for the extra time and your session ends in the same tap.
                     </Text>
 
                     <View style={{ backgroundColor: 'rgba(255,255,255,0.03)', padding: 18, borderRadius: 24, borderWidth: 1, borderColor: 'rgba(255,255,255,0.06)', marginBottom: 16 }}>
@@ -2448,47 +2527,47 @@ export default function FinderDashboard() {
                         </View>
                       </View>
 
+                      {/* The booked time was paid before the car arrived, so
+                          repeating it here as "Base Price" would read as a
+                          second charge for the same parking. Only the extra
+                          time is owed now. */}
                       <View style={{ gap: 10 }}>
                         <View style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center' }}>
-                          <Text style={{ color: '#94a3b8', fontSize: 13, fontWeight: '600' }}>Base Price</Text>
-                          <Text style={{ color: '#fff', fontSize: 16, fontWeight: '900' }}>₹{Number(bookingDetails?.basePrice || bookingDetails?.totalPrice || 0).toFixed(2)}</Text>
+                          <Text style={{ color: '#94a3b8', fontSize: 13, fontWeight: '600' }}>Booked time</Text>
+                          <Text style={{ color: '#10b981', fontSize: 14, fontWeight: '800' }}>Already paid</Text>
                         </View>
-                        {(bookingDetails?.arrears || 0) > 0 && (
-                          <View style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center' }}>
-                            <Text style={{ color: '#f43f5e', fontSize: 13, fontWeight: '800' }}>Arrears</Text>
-                            <Text style={{ color: '#f43f5e', fontSize: 16, fontWeight: '900' }}>₹{Number(bookingDetails?.arrears || 0).toFixed(2)}</Text>
-                          </View>
-                        )}
                         <View style={{ height: 1, backgroundColor: 'rgba(255,255,255,0.05)' }} />
                         <View style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center' }}>
-                          <Text style={{ color: '#fff', fontSize: 18, fontWeight: '900' }}>Total</Text>
-                          <Text style={{ color: '#6366f1', fontSize: 24, fontWeight: '900' }}>₹{Number(bookingDetails?.finalAmount || bookingDetails?.totalPrice || 0).toFixed(2)}</Text>
+                          <Text style={{ color: '#fff', fontSize: 18, fontWeight: '900' }}>Extra time</Text>
+                          <Text style={{ color: '#6366f1', fontSize: 24, fontWeight: '900' }}>₹{Number(bookingDetails?.amountDue || 0).toFixed(2)}</Text>
                         </View>
                       </View>
                     </View>
 
+                    {/* One button, two jobs. While money is owed it pays and
+                        ends in the same tap; with nothing owed it just ends.
+                        Either way the server has already stopped the clock, so
+                        reading this screen costs the driver nothing. */}
                     <TouchableOpacity
                       activeOpacity={0.9}
-                      disabled={isLoading}
-                      style={{ backgroundColor: '#6366f1', paddingVertical: 18, borderRadius: 20, alignItems: 'center', marginBottom: 10 }}
+                      disabled={isLoading || isRazorpayVisible}
+                      style={{ backgroundColor: '#6366f1', paddingVertical: 18, borderRadius: 20, alignItems: 'center', marginBottom: 10, opacity: isLoading || isRazorpayVisible ? 0.6 : 1 }}
                       onPress={async () => {
                         if (!bookingDetails?.id) return;
-                        setIsLoading(true);
-                        try {
-                          Haptics.notificationAsync(Haptics.NotificationFeedbackType.Warning);
-                          const res = await apiClient.post(`/bookings/${bookingDetails.id}/request-checkout`);
-                          if (res.data?.success) {
-                            setBookingDetails(prev => prev ? { ...prev, ...res.data.data } : prev);
-                            setStep('awaiting_owner');
-                          }
-                        } catch (e: any) {
-                          Alert.alert('Checkout Failed', e.response?.data?.message || 'Unable to request checkout.');
-                        } finally {
-                          setIsLoading(false);
+                        if (Number(bookingDetails?.amountDue || 0) > 0) {
+                          await handleRazorpayPay('overstay');
+                        } else {
+                          await endSession();
                         }
                       }}
                     >
-                      <Text style={{ color: '#fff', fontSize: 16, fontWeight: '900' }}>{isLoading ? 'Sending…' : 'Request Checkout'}</Text>
+                      <Text style={{ color: '#fff', fontSize: 16, fontWeight: '900' }}>
+                        {isLoading
+                          ? 'Please wait…'
+                          : Number(bookingDetails?.amountDue || 0) > 0
+                            ? `Pay ₹${Number(bookingDetails?.amountDue || 0).toFixed(2)} and end session`
+                            : 'End session'}
+                      </Text>
                     </TouchableOpacity>
 
                     <TouchableOpacity
@@ -2559,7 +2638,7 @@ export default function FinderDashboard() {
                     ratePerHour={spots.find(s => s.id === selectedSpotId)?.price}
                     fallbackTotal={Number(bookingDetails?.finalAmount || bookingDetails?.totalPrice || 0)}
                     busy={isLoading || isRazorpayVisible}
-                    onPay={handleRazorpayPay}
+                    onPay={() => handleRazorpayPay('final')}
                   />
                 )}
 
