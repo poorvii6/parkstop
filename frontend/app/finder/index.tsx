@@ -1129,6 +1129,15 @@ export default function FinderDashboard() {
                 Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
                 setStep('active_parking');
                 clearInterval(pollInterval);
+              } else if ((step === 'awaiting_owner' || step === 'checkout_verification') && currentBooking.status === 'active') {
+                // Sent back by the owner and the socket event was missed.
+                setBookingDetails({ ...bookingDetails, ...currentBooking, amountDue: 0 });
+                Haptics.notificationAsync(Haptics.NotificationFeedbackType.Warning);
+                setStep('active_parking');
+                Alert.alert(
+                  'Your car is still at the spot',
+                  'The spot owner says your vehicle has not left yet. Move it, then end your session from the spot. Your parking time is still running.'
+                );
               } else if (step === 'booking_confirm' && currentBooking.payment_status !== bookingDetails.payment_status) {
                 // A UPI payment can settle after the sheet has closed, and the
                 // webhook marks the booking paid server-side. Pick that up, so
@@ -1182,8 +1191,29 @@ export default function FinderDashboard() {
       if (String(b?.id) === String(bookingDetails?.id)) {
         Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
         setBookingDetails((prev: any) => (prev ? { ...prev, basePrice: b.total_price, finalAmount: b.total_price, ...b } : b));
-        setStep('payment');
+        // The booked time was paid before check-in, so a confirmed checkout
+        // with nothing outstanding goes straight to the receipt.
+        setStep(b?.payment_status === 'paid' ? 'receipt' : 'payment');
       }
+    });
+    return () => off();
+  }, [step, bookingDetails?.id]);
+
+  // The owner says the car has not actually left. The session goes back on the
+  // clock, so the driver has to be told now -- they are probably walking away
+  // from the spot believing they are done.
+  useEffect(() => {
+    if (!['awaiting_owner', 'checkout_verification'].includes(step) || !bookingDetails?.id) return;
+    const off = onRealtime('booking:checkout_disputed', (b: any) => {
+      if (String(b?.id) !== String(bookingDetails?.id)) return;
+      Haptics.notificationAsync(Haptics.NotificationFeedbackType.Warning);
+      // The price written when they asked to leave is void now, so drop it.
+      setBookingDetails(prev => prev ? { ...prev, amountDue: 0 } : prev);
+      setStep('active_parking');
+      Alert.alert(
+        'Your car is still at the spot',
+        `${b?.spot_title || 'The spot owner'} says your vehicle has not left yet. Move it, then end your session from the spot. Your parking time is still running.`
+      );
     });
     return () => off();
   }, [step, bookingDetails?.id]);

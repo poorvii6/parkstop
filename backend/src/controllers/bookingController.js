@@ -12,6 +12,13 @@ const BookingSettlementService = require('../services/payments/BookingSettlement
 const BookingRefundService = require('../services/BookingRefundService');
 
 /**
+ * How many times one owner may send a driver back to the spot before it stops
+ * being a mistake and becomes a dispute for ParkStop to settle. Each refusal
+ * restarts the driver's meter, so this cannot be unlimited.
+ */
+const MAX_CHECKOUT_DISPUTES = Number(process.env.MAX_CHECKOUT_DISPUTES || 2);
+
+/**
  * What to tell a driver who just cancelled. "Booking cancelled successfully"
  * on a refund that failed told them nothing was owed; they need to know the
  * money is still coming.
@@ -390,6 +397,102 @@ class BookingController {
     } catch (error) {
       logger.error('Request checkout error:', error);
       return res.status(500).json({ success: false, message: 'Failed to request checkout' });
+    }
+  }
+
+  /**
+   * DISPUTE CHECKOUT (Spotter only)
+   *
+   * The owner's answer when the car has NOT actually gone.
+   *
+   * Confirming was the only answer an owner had, and "Not yet" only hid the
+   * banner -- the 15-minute sweep then confirmed for them anyway. So a driver
+   * could tap "End session" from anywhere, wait out a sleeping owner, and have
+   * the session closed with their car still in the bay: the meter stopped, the
+   * bill fixed at that moment, and the spot shown as free while it was not.
+   * The app checks the driver's distance from the spot, but that check runs on
+   * the driver's own phone and decides nothing.
+   *
+   * This puts the session back on the clock. Clearing actual_end_time is the
+   * whole point: the price was written when the driver asked to leave, and
+   * leaving it there would let them freeze the bill early and keep parking.
+   * Cleared, the next checkout prices the time they actually used.
+   *
+   * Capped, because this cuts both ways -- an owner who could dispute forever
+   * would be running a driver's bill up at will.
+   */
+  static async disputeCheckout(req, res) {
+    try {
+      if (!hasRole(req.user, 'SPOTTER')) {
+        return res.status(403).json({ success: false, message: 'Only the spot owner can answer a checkout request' });
+      }
+
+      const bookingId = req.params.id;
+      const booking = await Booking.findById(bookingId);
+      if (!booking) {
+        return res.status(404).json({ success: false, message: 'Booking not found' });
+      }
+
+      const spot = await ParkingSpot.findById(booking.spot_id);
+      if (!spot || spot.spotter_id !== req.user.id) {
+        return res.status(403).json({ success: false, message: 'Unauthorized to answer this checkout' });
+      }
+      if (booking.status !== 'checkout_pending') {
+        return res.status(400).json({ success: false, message: 'This booking is not awaiting your confirmation' });
+      }
+
+      const used = Number(booking.checkout_disputes || 0);
+      if (used >= MAX_CHECKOUT_DISPUTES) {
+        return res.status(400).json({
+          success: false,
+          code: 'DISPUTE_LIMIT_REACHED',
+          message: `You have already sent this driver back ${used} times. Please report a problem so ParkStop can look into it.`
+        });
+      }
+
+      const prisma = require('../config/prisma');
+      const updated = await prisma.bookings.update({
+        where: { id: parseInt(bookingId) },
+        data: {
+          status: 'active',
+          // The meter runs again, and the next checkout reprices from scratch.
+          actual_end_time: null,
+          checkout_disputes: { increment: 1 },
+          updated_at: new Date()
+        }
+      });
+
+      const left = MAX_CHECKOUT_DISPUTES - Number(updated.checkout_disputes || 0);
+
+      try {
+        emitToUser(booking.user_id, 'booking:checkout_disputed', {
+          id: updated.id,
+          spot_title: spot.title,
+          disputes_left: left
+        });
+      } catch (e) { logger.warn('checkout_disputed emit failed:', e?.message); }
+
+      // The driver is very likely walking away from the spot, so a push is the
+      // only thing that reaches them.
+      Promise.resolve()
+        .then(() => NotificationService.sendPushNotification(booking.user_id, {
+          title: 'Your car is still at the spot',
+          body: `${spot.title || 'The spot owner'} says your vehicle has not left yet. Move it, then end your session from the spot. Your parking time is still running.`,
+          data: { bookingId: updated.id, type: 'checkout_disputed' }
+        }))
+        .catch((e) => logger.warn('checkout_disputed push failed:', e?.message));
+
+      logger.info(`Owner ${req.user.id} disputed checkout for booking ${bookingId} (${updated.checkout_disputes} of ${MAX_CHECKOUT_DISPUTES})`);
+
+      return res.json({
+        success: true,
+        message: 'The driver has been told their car is still at your spot. Their parking time keeps running.',
+        disputes_left: left,
+        data: updated
+      });
+    } catch (error) {
+      logger.error('Dispute checkout error:', error);
+      return res.status(500).json({ success: false, message: 'Failed to answer this checkout request' });
     }
   }
 

@@ -138,6 +138,20 @@ router.post(
 );
 
 /**
+ * ✅ DISPUTE CHECKOUT (Spotter only) — owner says the car has NOT left
+ */
+router.post(
+  '/:id/dispute-checkout',
+  authenticate,
+  authorize('SPOTTER'),
+  [
+    param('id').isInt().withMessage('Booking ID must be an integer'),
+    validate
+  ],
+  BookingController.disputeCheckout
+);
+
+/**
  * ✅ CANCEL BOOKING (Finder only)
  */
 router.put(
