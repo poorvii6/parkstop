@@ -118,6 +118,12 @@ router.post(
   authorize('FINDER'),
   [
     param('id').isInt().withMessage('Booking ID must be an integer'),
+    // Where the driver says they are. The controller checks it against the
+    // spot's own pin and refuses a session ended from across town. Optional
+    // here so the controller can answer with its own message rather than a
+    // validation error; absent still means refused.
+    body('lat').optional({ nullable: true }).isFloat({ min: -90, max: 90 }).withMessage('lat must be a latitude'),
+    body('lng').optional({ nullable: true }).isFloat({ min: -180, max: 180 }).withMessage('lng must be a longitude'),
     validate
   ],
   BookingController.requestCheckout

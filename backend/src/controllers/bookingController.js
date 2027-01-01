@@ -10,6 +10,7 @@ const CommissionService = require('../services/CommissionService');
 const PayoutService = require('../services/payments/PayoutService');
 const BookingSettlementService = require('../services/payments/BookingSettlementService');
 const BookingRefundService = require('../services/BookingRefundService');
+const { metresBetween } = require('../utils/geo');
 
 /**
  * How many times one owner may send a driver back to the spot before it stops
@@ -17,6 +18,14 @@ const BookingRefundService = require('../services/BookingRefundService');
  * restarts the driver's meter, so this cannot be unlimited.
  */
 const MAX_CHECKOUT_DISPUTES = Number(process.env.MAX_CHECKOUT_DISPUTES || 2);
+
+/**
+ * How far from the spot a driver may be and still end their session, in
+ * metres. Generous on purpose: a phone's fix drifts, driveways sit behind
+ * buildings, and refusing an honest driver standing at the gate is worse than
+ * letting one stand across the road.
+ */
+const CHECKOUT_RADIUS_M = Number(process.env.CHECKOUT_RADIUS_M || 250);
 
 /**
  * What to tell a driver who just cancelled. "Booking cancelled successfully"
@@ -309,6 +318,59 @@ class BookingController {
       const spot = await ParkingSpot.findById(booking.spot_id);
       if (!spot) {
         return res.status(404).json({ success: false, message: 'Spot not found' });
+      }
+
+      // The driver has to actually be at the spot.
+      //
+      // The app already refuses to send this from more than 250 m away -- but
+      // that check runs on the driver's own phone, so the server never sees it
+      // and anything calling the API directly walks straight past it. A driver
+      // could end their session from home, wait out an owner who was asleep,
+      // and have the 15-minute sweep close it for them with the car still in
+      // the bay: meter stopped, bill frozen at the tap, spot back on the map
+      // as free. The owner's "Car is still here" answer only helps an owner
+      // who is looking at their phone.
+      //
+      // Checked BEFORE the meter is stopped below. A refused attempt must not
+      // leave an actual_end_time behind, or a driver too far away still gets
+      // to freeze their price and go on parking against it.
+      //
+      // This is not proof -- coordinates come from the driver's phone and a
+      // determined faker can send whatever they like. It closes the easy door.
+      // The owner's refusal and the checkout PIN are what stand behind it.
+      //
+      // Skipped while already checkout_pending: that call is the app
+      // re-notifying a silent owner, and a driver waiting by their car should
+      // not be refused a nudge because their fix drifted.
+      const spotLat = spot.latitude == null ? null : Number(spot.latitude);
+      const spotLng = spot.longitude == null ? null : Number(spot.longitude);
+      const hasSpotPin = Number.isFinite(spotLat) && Number.isFinite(spotLng);
+
+      if (booking.status === 'active' && hasSpotPin) {
+        const lat = Number(req.body?.lat ?? req.body?.latitude);
+        const lng = Number(req.body?.lng ?? req.body?.longitude);
+
+        if (!Number.isFinite(lat) || !Number.isFinite(lng)) {
+          // Allowing this would make the whole check optional: anyone wanting
+          // past it would simply leave the coordinates out. The driver is not
+          // stuck -- the owner can end the session at the spot with the
+          // checkout PIN, and the two-hour sweep closes a forgotten one.
+          return res.status(403).json({
+            success: false,
+            code: 'LOCATION_REQUIRED',
+            message: 'Turn on location so we can confirm you are at the spot, then end your session again. The owner can also end it with your checkout PIN.'
+          });
+        }
+
+        const away = Math.round(metresBetween(lat, lng, spotLat, spotLng));
+        if (away > CHECKOUT_RADIUS_M) {
+          return res.status(403).json({
+            success: false,
+            code: 'TOO_FAR_FROM_SPOT',
+            distance_m: away,
+            message: `You are about ${away >= 1000 ? `${(away / 1000).toFixed(1)} km` : `${away} m`} from the spot. Go back to your vehicle to end the session.`
+          });
+        }
       }
 
       const prisma = require('../config/prisma');

@@ -1325,7 +1325,14 @@ export default function FinderDashboard() {
     if (!bookingDetails?.id) return;
     setIsLoading(true);
     try {
-      const res = await apiClient.post(`/bookings/${bookingDetails.id}/request-checkout`);
+      // The server checks this against the spot's own pin, because the
+      // distance check on this screen runs here on the phone and decides
+      // nothing. Sent as whatever the last fix was; the server refuses if it
+      // is missing, which is the point.
+      const res = await apiClient.post(`/bookings/${bookingDetails.id}/request-checkout`, {
+        lat: userLocation?.lat,
+        lng: userLocation?.lng,
+      });
       if (res.data?.success) {
         Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
         setBookingDetails(prev => prev ? { ...prev, ...res.data.data, amountDue: 0 } : prev);
@@ -2633,7 +2640,10 @@ export default function FinderDashboard() {
                         if (!bookingDetails?.id) return;
                         try {
                           Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
-                          await apiClient.post(`/bookings/${bookingDetails.id}/request-checkout`);
+                          await apiClient.post(`/bookings/${bookingDetails.id}/request-checkout`, {
+                            lat: userLocation?.lat,
+                            lng: userLocation?.lng,
+                          });
                           Alert.alert('Owner nudged', "We've re-notified the spot owner to confirm your checkout.");
                         } catch (e: any) {
                           Alert.alert('Could not nudge', e.response?.data?.message || 'Please try again.');
