@@ -524,7 +524,7 @@
       ? html`<form class="panel" onSubmit=${submitDetails} style="gap:12px">
           <button type="button" class="back" onClick=${onCancel}><${Icon} n="back" />Back</button>
           <div><p class="eyebrow">Step 1 of ${needCode ? 2 : 1} · Owner details</p><h2 style="font-size:24px;margin-top:6px">Become a spot owner</h2>
-            <p class="muted" style="font-size:14px">We need a few details before you can list a space. Next you will verify your identity (Aadhaar, PAN, selfie, bank and property proof) before finders can see your spots.</p></div>
+            <p class="muted" style="font-size:14px">We need a few details before you can list a space. Next you will verify your identity (Aadhaar, PAN, selfie and bank). Each space you list is then checked on its own, with its own property document.</p></div>
           <${Field} label="Name on your account" id="ow-name"><input id="ow-name" class="input" value=${user.full_name || user.name || ''} disabled /><//>
           <div class="form-grid">
             <${Field} label="Mobile number" id="ow-phone"><input id="ow-phone" class="input" inputmode="tel" placeholder="98765 43210" value=${f.phone} onInput=${(e) => set('phone', e.target.value)} /><//>
@@ -1398,7 +1398,7 @@
   }
 
   // ---- owner verification ----
-  const DOC_TYPES = [['electricity_bill', 'Electricity bill'], ['property_tax', 'Property tax receipt'], ['rent_agreement', 'Rent agreement'], ['sale_deed', 'Sale deed'], ['water_bill', 'Water bill'], ['other', 'Other document']];
+  const DOC_TYPES = [['khata_certificate', 'Khata certificate'], ['sale_deed', 'Sale deed'], ['partition_deed', 'Partition deed'], ['property_tax', 'Property tax receipt'], ['encumbrance_certificate', 'Encumbrance certificate'], ['bbmp_papers', 'Municipal (BBMP) papers'], ['rent_agreement', 'Rent agreement'], ['other', 'Other document']];
   function SelfieCapture({ onFile }) {
     const vid = useRef(null);
     const [stream, setStream] = useState(null);
@@ -1429,7 +1429,6 @@
     const [pan, setPan] = useState('');
     const [bank, setBank] = useState({ acc: '', acc2: '', ifsc: '' });
     const [selfie, setSelfie] = useState(null);
-    const [prop, setProp] = useState({ type: 'electricity_bill', address: '', file: null });
     const [busy, setBusy] = useState(false);
     const run = async (fn, msg) => { setBusy(true); const r = await attempt(fn, msg); setBusy(false); if (r) { await reload(); reloadAll(); setOpen(null); } return r; };
     if (!v) return err ? html`<${ErrorBox} msg=${err} retry=${reload} />` : html`<${Busy} />`;
@@ -1440,7 +1439,6 @@
       { k: 'pan', t: 'PAN card', done: v.steps.pan, info: d.pan && d.pan.masked, why: 'Must be your personal PAN, in the same name.' },
       { k: 'selfie', t: 'Live selfie', done: v.steps.selfie, info: 'Face matched with Aadhaar', why: 'A fresh photo of you, matched to your Aadhaar photo.' },
       { k: 'bank', t: 'Bank account', done: v.steps.bank, info: d.bank && `${d.bank.bank_name || 'Bank'} ••${d.bank.last4}`, why: 'Your earnings are paid here. It must be in your name.' },
-      { k: 'property', t: 'Property proof', done: v.steps.property, info: d.property && (DOC_TYPES.find((x) => x[0] === d.property.doc_type) || [0, 'Document'])[1], why: 'Shows you may rent out this space. Checked by our team.' },
     ];
     const statusChip = { approved: ['Verified', 'ok'], pending: ['Under review', 'warn'], rejected: ['Needs changes', 'bad'], in_progress: ['In progress', ''], not_started: ['Not started', ''] }[v.status] || [v.status, ''];
     const body = (k) => {
@@ -1458,11 +1456,7 @@
         <input id="acc2" class="input mono" inputmode="numeric" placeholder="Type the account number again" value=${bank.acc2} onInput=${(e) => setBank({ ...bank, acc2: e.target.value.replace(/\s/g, '') })} />
         <input id="ifsc" class="input mono" maxlength="11" placeholder="IFSC, e.g. SBIN0001234" value=${bank.ifsc} onInput=${(e) => setBank({ ...bank, ifsc: e.target.value.toUpperCase() })} />
         <button class="btn primary" disabled=${busy || !bank.acc || bank.ifsc.length !== 11}>Verify bank account</button></form>`;
-      return html`<form class="stack" onSubmit=${(e) => { e.preventDefault(); const fd = new FormData(); fd.append('doc_type', prop.type); fd.append('address', prop.address.trim()); fd.append('document', prop.file); run(() => api.post('/owner-verification/property', fd), 'Document uploaded'); }}>
-        <select id="doctype" class="input" value=${prop.type} onChange=${(e) => setProp({ ...prop, type: e.target.value })}>${DOC_TYPES.map(([k2, t]) => html`<option value=${k2}>${t}</option>`)}</select>
-        <input id="propaddr" class="input" placeholder="Full address of the parking space" value=${prop.address} onInput=${(e) => setProp({ ...prop, address: e.target.value })} />
-        <input id="propfile" class="input" type="file" accept="image/*" onChange=${(e) => setProp({ ...prop, file: (e.target.files || [])[0] || null })} />
-        <button class="btn primary" disabled=${busy || !prop.file || prop.address.trim().length < 10}>Upload document</button></form>`;
+      return null;
     };
     return html`
       <div class="dash-head"><div><p class="eyebrow">Spot owner</p><h1>Verification</h1></div><span class=${'chip ' + statusChip[1]}>${statusChip[0]}</span></div>
@@ -1479,7 +1473,7 @@
           ${open === s.k && !locked && html`<div class="vstep-b">${body(s.k)}</div>`}
         </div>`)}
       </div></div>
-      ${!locked && html`<button class="btn primary block" disabled=${!v.all_done || busy} onClick=${() => run(() => api.post('/owner-verification/submit'), 'Sent for review. We will notify you.')}>${v.all_done ? 'Submit for review' : 'Finish all 5 steps to submit'}</button>`}`;
+      ${!locked && html`<button class="btn primary block" disabled=${!v.all_done || busy} onClick=${() => run(() => api.post('/owner-verification/submit'), 'Sent for review. We will notify you.')}>${v.all_done ? 'Submit for review' : 'Finish all 4 steps to submit'}</button>`}`;
   }
 
   function Owner({ user, me, reloadMe }) {
@@ -1550,10 +1544,10 @@
               <div><span>PAN</span><b>${detail.pan.verified_at ? `${detail.pan.masked} · ${detail.pan.registered_name} · match ${detail.pan.name_match} · Aadhaar-linked ${detail.pan.aadhaar_linked || '?'}` : 'Not done'}</b></div>
               <div><span>Selfie</span><b>${detail.selfie.verified_at ? `Liveness ${detail.selfie.liveness_score} · face match ${detail.selfie.face_match_score}` : 'Not done'}</b></div>
               <div><span>Bank</span><b>${detail.bank.verified_at ? `${detail.bank.bank_name || ''} ••${detail.bank.last4} · ${detail.bank.ifsc} · name at bank ${detail.bank.name_at_bank} (${detail.bank.name_match})` : 'Not done'}</b></div>
-              <div><span>Property</span><b>${detail.property.uploaded_at ? `${(DOC_TYPES.find((x) => x[0] === detail.property.doc_type) || [0, detail.property.doc_type])[1]} · ${detail.property.address}` : 'Not done'}</b></div>
+              <div><span>Property</span><b>${detail.legacy_property ? `${(DOC_TYPES.find((x) => x[0] === detail.legacy_property.doc_type) || [0, detail.legacy_property.doc_type])[1]} · ${detail.legacy_property.address} — legacy upload, never checked against a spot` : 'Checked per spot'}</b></div>
               <div><span>Spots</span><b>${(detail.user.parking_spots || []).map((p) => p.title).join(', ') || 'None yet'}</b></div>
             </div>
-            ${detail.property.doc_url && html`<a href=${detail.property.doc_url} target="_blank" rel="noopener"><img class="docimg" src=${detail.property.doc_url} alt="Property document" /></a>`}
+            ${detail.legacy_property && detail.legacy_property.doc_url && html`<a href=${detail.legacy_property.doc_url} target="_blank" rel="noopener"><img class="docimg" src=${detail.legacy_property.doc_url} alt="Property document uploaded under the old flow" /></a>`}
             ${(detail.flags || []).length > 0 && html`<div class="banner">${detail.flags.map((f) => html`<div><b>${f.code}</b> ${f.note || ''}</div>`)}</div>`}
             ${['pending', 'approved'].includes(detail.status) && (mode === 'reject' ? html`<form class="inline" onSubmit=${async (e) => { e.preventDefault(); if (await attempt(() => api.post(`/owner-verification/admin/${sel}/reject`, { reason: why }), 'Sent back to the owner')) after(); }}>
                 <input id="why" class="input" style="flex:1;min-width:200px" placeholder="What should they fix?" value=${why} onInput=${(e) => setWhy(e.target.value)} />
