@@ -1121,8 +1121,16 @@ export default function FinderDashboard() {
                 Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
                 setStep('active_parking');
                 clearInterval(pollInterval);
-              } else if ((step === 'awaiting_owner' || step === 'checkout_verification') && currentBooking.status === 'active') {
+              } else if (step === 'awaiting_owner' && currentBooking.status === 'active') {
                 // Sent back by the owner and the socket event was missed.
+                //
+                // Only from awaiting_owner. The checkout screen is reached
+                // BEFORE the request goes in, so the booking is still active
+                // while the driver reads their bill -- and this branch fired
+                // the moment they opened it, telling them the owner had sent
+                // them back and throwing them out of the screen. Reaching
+                // awaiting_owner means the status really was checkout_pending,
+                // so active again can only mean the owner refused.
                 setBookingDetails({ ...bookingDetails, ...currentBooking, amountDue: 0 });
                 Haptics.notificationAsync(Haptics.NotificationFeedbackType.Warning);
                 setStep('active_parking');
@@ -1195,7 +1203,7 @@ export default function FinderDashboard() {
   // clock, so the driver has to be told now -- they are probably walking away
   // from the spot believing they are done.
   useEffect(() => {
-    if (!['awaiting_owner', 'checkout_verification'].includes(step) || !bookingDetails?.id) return;
+    if (step !== 'awaiting_owner' || !bookingDetails?.id) return;
     const off = onRealtime('booking:checkout_disputed', (b: any) => {
       if (String(b?.id) !== String(bookingDetails?.id)) return;
       Haptics.notificationAsync(Haptics.NotificationFeedbackType.Warning);
