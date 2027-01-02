@@ -13,13 +13,13 @@ const NOW = new Date('2026-08-17T10:00:00Z');
 const at = (ms) => new Date(NOW.getTime() + ms);
 
 describe('advance fee', () => {
-  test('applies from two hours of lead onwards', () => {
-    expect(P.advanceFeeFor(at(2 * HOUR), NOW)).toBe(50);
+  test('applies from an hour and a half of lead onwards', () => {
+    expect(P.advanceFeeFor(at(1.5 * HOUR), NOW)).toBe(50);
     expect(P.advanceFeeFor(at(5 * HOUR), NOW)).toBe(50);
   });
 
   test('does not apply just under the threshold', () => {
-    expect(P.advanceFeeFor(at(2 * HOUR - MIN), NOW)).toBe(0);
+    expect(P.advanceFeeFor(at(1.5 * HOUR - MIN), NOW)).toBe(0);
     expect(P.advanceFeeFor(NOW, NOW)).toBe(0);
   });
 

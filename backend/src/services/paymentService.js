@@ -109,8 +109,25 @@ class PaymentService {
       });
       if (seen) return 'already_recorded';
 
+      // An overstay top-up is a SECOND payment on a booking already 'paid'.
+      //
+      // This claim required payment_status: { not: 'paid' }, which was right
+      // while money only ever arrived once, at checkout. Now the driver pays
+      // up front, so EVERY overstay payment is a second one on a booking that
+      // is already marked paid: the claim matched no rows, returned
+      // 'not_claimed', and the payment was never recorded -- Razorpay holding
+      // the driver's money while the app told them it had not gone through,
+      // and the owner credited for none of the extra time.
+      //
+      // So claim whenever the booking is still short of its price. A
+      // redelivered payment against a fully settled booking is still refused,
+      // and the same payment arriving twice is caught by the ledger check
+      // above, inside this transaction, with a UNIQUE index behind it.
+      const stillOwed = round2(gross - alreadyCollected) > 0;
       const claimed = await tx.bookings.updateMany({
-        where: { id: parseInt(bookingId), payment_status: { not: 'paid' } },
+        where: stillOwed
+          ? { id: parseInt(bookingId) }
+          : { id: parseInt(bookingId), payment_status: { not: 'paid' } },
         data: {
           payment_id: paymentId,
           payment_status: 'paid',

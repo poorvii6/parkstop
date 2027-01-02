@@ -107,13 +107,49 @@ export default function SpotterTabsLayout() {
     Animated.timing(slide2, { toValue: -140, duration: 280, useNativeDriver: true }).start(() => setCheckoutReq(null));
   };
 
+  // The owner's answer when the car is still sitting there.
+  //
+  // "Not yet" only hid this banner, and the server confirmed the checkout
+  // anyway after fifteen minutes -- so a driver could end their session from
+  // anywhere, wait out an owner who was asleep, and leave the car in the bay
+  // with the meter stopped. This sends them back and restarts their time.
+  const disputeCheckout = () => {
+    if (!checkoutReq?.id) return;
+    Alert.alert(
+      'Car is still here?',
+      'We will tell the driver to move their vehicle and end the session at your spot. Their parking time keeps running until they do.',
+      [
+        { text: 'Cancel', style: 'cancel' },
+        {
+          text: 'Tell the driver',
+          style: 'destructive',
+          onPress: async () => {
+            try {
+              setConfirming(true);
+              const res = await apiClient.post(`/bookings/${checkoutReq.id}/dispute-checkout`);
+              try { Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success); } catch {}
+              dismissCheckout();
+              Alert.alert('Driver told', res?.data?.message || 'The driver has been asked to move their car.');
+            } catch (e: any) {
+              Alert.alert('Could not send', e?.response?.data?.message || 'Please try again.');
+              if (e?.response?.status === 400) dismissCheckout();
+            } finally {
+              setConfirming(false);
+            }
+          },
+        },
+      ]
+    );
+  };
+
   const confirmCheckout = () => {
     if (!checkoutReq?.id) return;
     Alert.alert(
       'Confirm checkout',
       `Confirm the vehicle has left ${checkoutReq.title}${checkoutReq.slot ? ` (slot ${checkoutReq.slot})` : ''}? This lets the driver pay and frees your spot.`,
       [
-        { text: 'Not yet', style: 'cancel' },
+        { text: 'Cancel', style: 'cancel' },
+        { text: 'Car is still here', style: 'destructive', onPress: disputeCheckout },
         {
           text: 'Confirm',
           onPress: async () => {

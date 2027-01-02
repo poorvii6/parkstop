@@ -325,6 +325,37 @@ class Booking {
     return this.complete(bookingId);
   }
 
+  /**
+   * Price a stay that ends at `endTime`, in one place.
+   *
+   * complete() bills from it, and requestCheckout writes it onto the booking
+   * the moment the finder asks to leave — so the figure the driver is shown,
+   * the figure they are charged, and the figure the owner is settled on are
+   * the same number, derived once. They used to be derived twice, which is
+   * how a screen and a payment route can quietly disagree.
+   *
+   * An overstay inside the billing grace is priced as if the car left on
+   * time; see billableEndFor.
+   */
+  static async priceForStay(booking, endTime) {
+    const spot = booking.parking_spots;
+    const billableEnd = booking.end_time
+      ? BookingRefundPolicy.billableEndFor(endTime, booking.end_time)
+      : new Date(endTime);
+
+    let diffMs = billableEnd - new Date(booking.start_time);
+    if (diffMs < 0) diffMs = 60 * 1000;
+    const hours = Math.max(1, Math.ceil(diffMs / (1000 * 60)) / 60);
+
+    const pricing = await PricingService.calculatePrice({
+      basePrice: Number(spot.price_per_hour),
+      locationType: spot.location_type || 'urban',
+      spotId: booking.spot_id
+    });
+
+    return { hours, actualCharge: Number((hours * pricing.finalPrice).toFixed(2)), billableEnd };
+  }
+
   static async complete(bookingId, checkoutOtp = null) {
     return prisma.$transaction(async (tx) => {
       // Lock the row: the owner's confirmation and the automatic sweep can
@@ -357,19 +388,7 @@ class Booking {
       // Session and checkout was requested) rather than the owner's confirmation
       // time — a slow owner must never inflate the finder's charge.
       const endTime = booking.actual_end_time ? new Date(booking.actual_end_time) : new Date();
-      const startTime = new Date(booking.start_time);
-      let diffMs = endTime - startTime;
-      if (diffMs < 0) diffMs = 60 * 1000;
-
-      const hours = Math.max(1, Math.ceil(diffMs / (1000 * 60)) / 60);
-
-      const pricing = await PricingService.calculatePrice({
-        basePrice: Number(booking.parking_spots.price_per_hour),
-        locationType: booking.parking_spots.location_type || 'urban',
-        spotId: booking.spot_id
-      });
-
-      const actualCharge = Number((hours * pricing.finalPrice).toFixed(2));
+      const { hours, actualCharge } = await Booking.priceForStay(booking, endTime);
 
       // A prepaid booking is a floor, never a ceiling. This line used to write
       // the elapsed-time price straight over total_price, which for a finder

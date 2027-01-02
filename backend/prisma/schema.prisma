@@ -58,6 +58,10 @@ model bookings {
   // Separates a finder who cancelled from one who never arrived — different
   // rates, and only one of them has to ask.
   cancellation_reason String?   @db.VarChar(30)
+  // How many times the owner has answered a checkout request with "the car is
+  // still here". Each one puts the session back on the clock, so it is capped:
+  // without a limit an owner could hold a driver in a running session forever.
+  checkout_disputes   Int?      @default(0)
 
   parking_spots parking_spots? @relation(fields: [spot_id], references: [id], onDelete: NoAction, onUpdate: NoAction)
   users         users?         @relation(fields: [user_id], references: [id], onDelete: NoAction, onUpdate: NoAction)

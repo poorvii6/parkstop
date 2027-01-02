@@ -9,8 +9,19 @@
  * Environment:
  *   CASHFREE_VRS_CLIENT_ID      Secure ID client id ("TEST..." = sandbox keys)
  *   CASHFREE_VRS_CLIENT_SECRET  Secure ID client secret
- *   CASHFREE_VRS_PUBLIC_KEY     PEM public key for 2FA signature (x-cf-signature).
- *                               Needed because Railway has no fixed IP to whitelist.
+ *   CASHFREE_VRS_PUBLIC_KEY     PEM public key for the 2FA signature (x-cf-signature).
+ *                               An EXTRA layer, not a substitute. Secure ID accepts
+ *                               requests only from whitelisted IPs, in sandbox and in
+ *                               production, and a signature does not stand in for that
+ *                               — unlike Cashfree Payouts, where it does. We read it
+ *                               the other way round once and lost a day to it: the
+ *                               signature was sent and accepted, and the call still
+ *                               failed with "IP not whitelisted".
+ *                               So the deployment needs fixed egress addresses, and
+ *                               every one of them must be on the Secure ID allowlist
+ *                               — a host that load-balances egress over several
+ *                               addresses needs all of them listed, or calls fail
+ *                               intermittently rather than outright.
  *   CASHFREE_VRS_ENV            optional: "sandbox" | "production". If unset, it is
  *                               worked out from the keys themselves (secret
  *                               "..._test_..." or id "TEST..." => sandbox), so test
@@ -80,7 +91,7 @@ function headers(extra = {}) {
   if (!loggedSetup) {
     loggedSetup = true;
     // Safe to log: no secrets, just what is configured.
-    logger.info(`Cashfree VRS setup: env=${env}, clientId=${clientId.slice(0, 6)}…, publicKey=${sig ? 'loaded, signing requests' : 'MISSING (CASHFREE_VRS_PUBLIC_KEY not set) — Cashfree will check IP instead'}`);
+    logger.info(`Cashfree VRS setup: env=${env}, clientId=${clientId.slice(0, 6)}…, publicKey=${sig ? 'loaded, signing requests' : 'MISSING (CASHFREE_VRS_PUBLIC_KEY not set)'}; the allowlist is checked either way`);
   }
   return h;
 }
