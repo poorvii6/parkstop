@@ -5,10 +5,27 @@ const logger = require('../utils/logger');
 const { emitToUser } = require('../config/socket');
 const NotificationService = require('../services/notificationService');
 const PaymentService = require('../services/paymentService');
+const BookingRefundPolicy = require('../services/BookingRefundPolicy');
 const CommissionService = require('../services/CommissionService');
 const PayoutService = require('../services/payments/PayoutService');
 const BookingSettlementService = require('../services/payments/BookingSettlementService');
 const BookingRefundService = require('../services/BookingRefundService');
+const { metresBetween } = require('../utils/geo');
+
+/**
+ * How many times one owner may send a driver back to the spot before it stops
+ * being a mistake and becomes a dispute for ParkStop to settle. Each refusal
+ * restarts the driver's meter, so this cannot be unlimited.
+ */
+const MAX_CHECKOUT_DISPUTES = Number(process.env.MAX_CHECKOUT_DISPUTES || 2);
+
+/**
+ * How far from the spot a driver may be and still end their session, in
+ * metres. Generous on purpose: a phone's fix drifts, driveways sit behind
+ * buildings, and refusing an honest driver standing at the gate is worse than
+ * letting one stand across the road.
+ */
+const CHECKOUT_RADIUS_M = Number(process.env.CHECKOUT_RADIUS_M || 250);
 
 /**
  * What to tell a driver who just cancelled. "Booking cancelled successfully"
@@ -130,6 +147,14 @@ class BookingController {
         });
       }
 
+      // Check-in does not wait for money.
+      //
+      // Parking is paid at the END, to the owner, against the QR they raise
+      // once the car is actually leaving. Drivers here will not pay for
+      // parking they have not had yet, so a gate at check-in turns a booking
+      // into an argument on the driveway. The owner is not exposed by this:
+      // they are standing at their own spot with the car in it, and they do
+      // not confirm the checkout until the QR is paid.
       const updatedBooking = await Booking.verifyOTP(bookingId, otp);
 
       // Instantly tell the FINDER they're checked in so their screen advances
@@ -261,7 +286,10 @@ class BookingController {
       }
 
       const bookingId = req.params.id;
-      const booking = await Booking.findById(bookingId);
+      // Reassigned below: stamping the end of the session re-reads the row, and
+      // the balance check must see the freshly priced figures, not the ones
+      // from before the meter stopped.
+      let booking = await Booking.findById(bookingId);
       if (!booking) {
         return res.status(404).json({ success: false, message: 'Booking not found' });
       }
@@ -285,13 +313,98 @@ class BookingController {
         return res.status(404).json({ success: false, message: 'Spot not found' });
       }
 
+      // The driver has to actually be at the spot.
+      //
+      // The app already refuses to send this from more than 250 m away -- but
+      // that check runs on the driver's own phone, so the server never sees it
+      // and anything calling the API directly walks straight past it. A driver
+      // could end their session from home, wait out an owner who was asleep,
+      // and have the 15-minute sweep close it for them with the car still in
+      // the bay: meter stopped, bill frozen at the tap, spot back on the map
+      // as free. The owner's "Car is still here" answer only helps an owner
+      // who is looking at their phone.
+      //
+      // Checked BEFORE the meter is stopped below. A refused attempt must not
+      // leave an actual_end_time behind, or a driver too far away still gets
+      // to freeze their price and go on parking against it.
+      //
+      // This is not proof -- coordinates come from the driver's phone and a
+      // determined faker can send whatever they like. It closes the easy door.
+      // The owner's refusal and the checkout PIN are what stand behind it.
+      //
+      // Skipped while already checkout_pending: that call is the app
+      // re-notifying a silent owner, and a driver waiting by their car should
+      // not be refused a nudge because their fix drifted.
+      const spotLat = spot.latitude == null ? null : Number(spot.latitude);
+      const spotLng = spot.longitude == null ? null : Number(spot.longitude);
+      const hasSpotPin = Number.isFinite(spotLat) && Number.isFinite(spotLng);
+
+      if (booking.status === 'active' && hasSpotPin) {
+        const lat = Number(req.body?.lat ?? req.body?.latitude);
+        const lng = Number(req.body?.lng ?? req.body?.longitude);
+
+        if (!Number.isFinite(lat) || !Number.isFinite(lng)) {
+          // Allowing this would make the whole check optional: anyone wanting
+          // past it would simply leave the coordinates out. The driver is not
+          // stuck -- the owner can end the session at the spot with the
+          // checkout PIN, and the two-hour sweep closes a forgotten one.
+          return res.status(403).json({
+            success: false,
+            code: 'LOCATION_REQUIRED',
+            message: 'Turn on location so we can confirm you are at the spot, then end your session again. The owner can also end it with your checkout PIN.'
+          });
+        }
+
+        const away = Math.round(metresBetween(lat, lng, spotLat, spotLng));
+        if (away > CHECKOUT_RADIUS_M) {
+          return res.status(403).json({
+            success: false,
+            code: 'TOO_FAR_FROM_SPOT',
+            distance_m: away,
+            message: `You are about ${away >= 1000 ? `${(away / 1000).toFixed(1)} km` : `${away} m`} from the spot. Go back to your vehicle to end the session.`
+          });
+        }
+      }
+
       const prisma = require('../config/prisma');
       let updated = booking;
 
+      // Stop the meter the FIRST time they ask to leave, and price it then.
+      //
+      // Two reasons it is stamped here rather than at completion. The finder
+      // must be quoted a figure that does not move while they are paying it —
+      // a total that crept up between the quote and the payment would leave a
+      // few rupees outstanding and bounce them back out of checkout. And the
+      // charge must not depend on how quickly the owner gets round to
+      // confirming. Re-asking later does not move it: the stamp is only taken
+      // when there isn't one.
+      if (booking.status === 'active' && !booking.actual_end_time) {
+        const endedAt = new Date();
+        const { hours, actualCharge } = await Booking.priceForStay(booking, endedAt);
+        const { total } = BookingRefundPolicy.finalChargeFor({
+          amountPaid: Number(booking.amount_paid) || 0,
+          actualCharge,
+          advanceFee: Number(booking.advance_fee) || 0
+        });
+        booking = await prisma.bookings.update({
+          where: { id: parseInt(bookingId) },
+          data: { actual_end_time: endedAt, total_price: total, hours, updated_at: endedAt },
+          include: { parking_spots: true }
+        });
+      }
+
+      // The money is collected after this point, not before it.
+      //
+      // The driver asks to leave, the owner comes out and sees the car going,
+      // raises the QR from their own app and is paid on the spot. The QR is
+      // built from computePayable, so whatever the stamp above priced --
+      // including an overstay past the grace -- is in that one code. That is
+      // why the meter is stopped here rather than at completion: the figure on
+      // the QR has to be final before the owner shows it to anybody.
       if (booking.status === 'active') {
         updated = await prisma.bookings.update({
           where: { id: parseInt(bookingId) },
-          data: { status: 'checkout_pending', actual_end_time: new Date(), updated_at: new Date() }
+          data: { status: 'checkout_pending', updated_at: new Date() }
         });
       } else if (booking.status !== 'checkout_pending') {
         return res.status(400).json({ success: false, message: 'Session cannot be checked out from its current state' });
@@ -327,6 +440,102 @@ class BookingController {
     } catch (error) {
       logger.error('Request checkout error:', error);
       return res.status(500).json({ success: false, message: 'Failed to request checkout' });
+    }
+  }
+
+  /**
+   * DISPUTE CHECKOUT (Spotter only)
+   *
+   * The owner's answer when the car has NOT actually gone.
+   *
+   * Confirming was the only answer an owner had, and "Not yet" only hid the
+   * banner -- the 15-minute sweep then confirmed for them anyway. So a driver
+   * could tap "End session" from anywhere, wait out a sleeping owner, and have
+   * the session closed with their car still in the bay: the meter stopped, the
+   * bill fixed at that moment, and the spot shown as free while it was not.
+   * The app checks the driver's distance from the spot, but that check runs on
+   * the driver's own phone and decides nothing.
+   *
+   * This puts the session back on the clock. Clearing actual_end_time is the
+   * whole point: the price was written when the driver asked to leave, and
+   * leaving it there would let them freeze the bill early and keep parking.
+   * Cleared, the next checkout prices the time they actually used.
+   *
+   * Capped, because this cuts both ways -- an owner who could dispute forever
+   * would be running a driver's bill up at will.
+   */
+  static async disputeCheckout(req, res) {
+    try {
+      if (!hasRole(req.user, 'SPOTTER')) {
+        return res.status(403).json({ success: false, message: 'Only the spot owner can answer a checkout request' });
+      }
+
+      const bookingId = req.params.id;
+      const booking = await Booking.findById(bookingId);
+      if (!booking) {
+        return res.status(404).json({ success: false, message: 'Booking not found' });
+      }
+
+      const spot = await ParkingSpot.findById(booking.spot_id);
+      if (!spot || spot.spotter_id !== req.user.id) {
+        return res.status(403).json({ success: false, message: 'Unauthorized to answer this checkout' });
+      }
+      if (booking.status !== 'checkout_pending') {
+        return res.status(400).json({ success: false, message: 'This booking is not awaiting your confirmation' });
+      }
+
+      const used = Number(booking.checkout_disputes || 0);
+      if (used >= MAX_CHECKOUT_DISPUTES) {
+        return res.status(400).json({
+          success: false,
+          code: 'DISPUTE_LIMIT_REACHED',
+          message: `You have already sent this driver back ${used} times. Please report a problem so ParkStop can look into it.`
+        });
+      }
+
+      const prisma = require('../config/prisma');
+      const updated = await prisma.bookings.update({
+        where: { id: parseInt(bookingId) },
+        data: {
+          status: 'active',
+          // The meter runs again, and the next checkout reprices from scratch.
+          actual_end_time: null,
+          checkout_disputes: { increment: 1 },
+          updated_at: new Date()
+        }
+      });
+
+      const left = MAX_CHECKOUT_DISPUTES - Number(updated.checkout_disputes || 0);
+
+      try {
+        emitToUser(booking.user_id, 'booking:checkout_disputed', {
+          id: updated.id,
+          spot_title: spot.title,
+          disputes_left: left
+        });
+      } catch (e) { logger.warn('checkout_disputed emit failed:', e?.message); }
+
+      // The driver is very likely walking away from the spot, so a push is the
+      // only thing that reaches them.
+      Promise.resolve()
+        .then(() => NotificationService.sendPushNotification(booking.user_id, {
+          title: 'Your car is still at the spot',
+          body: `${spot.title || 'The spot owner'} says your vehicle has not left yet. Move it, then end your session from the spot. Your parking time is still running.`,
+          data: { bookingId: updated.id, type: 'checkout_disputed' }
+        }))
+        .catch((e) => logger.warn('checkout_disputed push failed:', e?.message));
+
+      logger.info(`Owner ${req.user.id} disputed checkout for booking ${bookingId} (${updated.checkout_disputes} of ${MAX_CHECKOUT_DISPUTES})`);
+
+      return res.json({
+        success: true,
+        message: 'The driver has been told their car is still at your spot. Their parking time keeps running.',
+        disputes_left: left,
+        data: updated
+      });
+    } catch (error) {
+      logger.error('Dispute checkout error:', error);
+      return res.status(500).json({ success: false, message: 'Failed to answer this checkout request' });
     }
   }
 

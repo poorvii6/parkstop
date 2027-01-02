@@ -220,6 +220,10 @@ export default function FinderDashboard() {
     basePrice?: number;
     arrears?: number;
     finalAmount?: number;
+    /** 'paid' once the money for this booking is in. The server refuses check-in without it. */
+    payment_status?: string;
+    /** What the server says is still owed, in rupees. Set from a 402 at checkout. */
+    amountDue?: number;
   } | null>(null);
   const [elapsedMinutes, setElapsedMinutes] = useState(0);
   const [hasLocationPermission, setHasLocationPermission] = useState(true);
@@ -1117,10 +1121,27 @@ export default function FinderDashboard() {
                 Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
                 setStep('active_parking');
                 clearInterval(pollInterval);
+              } else if ((step === 'awaiting_owner' || step === 'checkout_verification') && currentBooking.status === 'active') {
+                // Sent back by the owner and the socket event was missed.
+                setBookingDetails({ ...bookingDetails, ...currentBooking, amountDue: 0 });
+                Haptics.notificationAsync(Haptics.NotificationFeedbackType.Warning);
+                setStep('active_parking');
+                Alert.alert(
+                  'Your car is still at the spot',
+                  'The spot owner says your vehicle has not left yet. Move it, then end your session from the spot. Your parking time is still running.'
+                );
+              } else if (step === 'booking_confirm' && currentBooking.payment_status !== bookingDetails.payment_status) {
+                // A UPI payment can settle after the sheet has closed, and the
+                // webhook marks the booking paid server-side. Pick that up, so
+                // the PIN appears without the driver reopening the app.
+                setBookingDetails({ ...bookingDetails, ...currentBooking });
               } else if ((step === 'checkout_verification' || step === 'awaiting_owner') && currentBooking.status === 'completed') {
                 setBookingDetails({ ...bookingDetails, ...currentBooking });
                 Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
-                setStep('payment');
+                // Paid up front now, so a closed session goes straight to the
+                // receipt. The payment screen is only for older bookings that
+                // were taken before the money moved.
+                setStep(currentBooking.payment_status === 'paid' ? 'receipt' : 'payment');
                 clearInterval(pollInterval);
               }
             }
@@ -1162,8 +1183,29 @@ export default function FinderDashboard() {
       if (String(b?.id) === String(bookingDetails?.id)) {
         Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
         setBookingDetails((prev: any) => (prev ? { ...prev, basePrice: b.total_price, finalAmount: b.total_price, ...b } : b));
-        setStep('payment');
+        // The booked time was paid before check-in, so a confirmed checkout
+        // with nothing outstanding goes straight to the receipt.
+        setStep(b?.payment_status === 'paid' ? 'receipt' : 'payment');
       }
+    });
+    return () => off();
+  }, [step, bookingDetails?.id]);
+
+  // The owner says the car has not actually left. The session goes back on the
+  // clock, so the driver has to be told now -- they are probably walking away
+  // from the spot believing they are done.
+  useEffect(() => {
+    if (!['awaiting_owner', 'checkout_verification'].includes(step) || !bookingDetails?.id) return;
+    const off = onRealtime('booking:checkout_disputed', (b: any) => {
+      if (String(b?.id) !== String(bookingDetails?.id)) return;
+      Haptics.notificationAsync(Haptics.NotificationFeedbackType.Warning);
+      // The price written when they asked to leave is void now, so drop it.
+      setBookingDetails(prev => prev ? { ...prev, amountDue: 0 } : prev);
+      setStep('active_parking');
+      Alert.alert(
+        'Your car is still at the spot',
+        `${b?.spot_title || 'The spot owner'} says your vehicle has not left yet. Move it, then end your session from the spot. Your parking time is still running.`
+      );
     });
     return () => off();
   }, [step, bookingDetails?.id]);
@@ -1259,6 +1301,40 @@ export default function FinderDashboard() {
     }
   };
 
+  // ── Ending the session ───────────────────────────────────────────────────
+  //
+  // The server stops the meter on this call and prices the stay, then tells
+  // the owner. Nothing is collected here: the owner comes out, sees the car
+  // leaving, and raises a QR from their own app for whatever this priced --
+  // the booked time and any overstay past the grace, in one code.
+  //
+  // The meter stops here rather than at completion so the figure on that QR
+  // is final before the owner shows it to anyone, and so the driver is not
+  // charged for how long the owner takes to come out.
+  const endSession = async () => {
+    if (!bookingDetails?.id) return;
+    setIsLoading(true);
+    try {
+      // The server checks this against the spot's own pin, because the
+      // distance check on this screen runs here on the phone and decides
+      // nothing. Sent as whatever the last fix was; the server refuses if it
+      // is missing, which is the point.
+      const res = await apiClient.post(`/bookings/${bookingDetails.id}/request-checkout`, {
+        lat: userLocation?.lat,
+        lng: userLocation?.lng,
+      });
+      if (res.data?.success) {
+        Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
+        setBookingDetails(prev => prev ? { ...prev, ...res.data.data, amountDue: 0 } : prev);
+        setStep('awaiting_owner');
+      }
+    } catch (e: any) {
+      Alert.alert('Could not end session', e?.response?.data?.message || 'Please try again.');
+    } finally {
+      setIsLoading(false);
+    }
+  };
+
   const handleRazorpaySuccess = async (data: {
     razorpay_payment_id: string;
     razorpay_order_id: string;
@@ -1279,6 +1355,7 @@ export default function FinderDashboard() {
         Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
         // Show the amount actually charged (the order is in paise).
         const paid = razorpayOrder ? razorpayOrder.amount / 100 : null;
+
         if (paid) setBookingDetails(prev => prev ? { ...prev, finalAmount: paid } : prev);
         setStep('receipt');
       } else {
@@ -1408,7 +1485,8 @@ export default function FinderDashboard() {
           checkoutOtp: res.data.data.checkout_otp,
           created_at: res.data.data.created_at || new Date().toISOString(),
           start_time: res.data.data.start_time || new Date().toISOString(),
-          payment_mode: 'online'
+          payment_mode: 'online',
+          payment_status: res.data.data.payment_status || 'pending'
         });
         setStep('booking_confirm');
       }
@@ -2404,7 +2482,8 @@ export default function FinderDashboard() {
                           if (!bookingDetails?.id) return;
                           setIsLoading(true);
                           try {
-                            // Fetch checkout amount first, then show checkout verification
+                            // Show the driver what the owner is about to ask
+                            // for, before they commit to leaving.
                             const amtRes = await apiClient.get(`/bookings/${bookingDetails.id}/checkout-amount`);
                             if (amtRes.data?.success) {
                               setBookingDetails(prev => prev ? {
@@ -2432,7 +2511,7 @@ export default function FinderDashboard() {
                   <View style={{ paddingVertical: 10 }}>
                     <Text style={{ color: '#fff', fontSize: 22, fontWeight: '900', marginBottom: 4, letterSpacing: -0.5 }}>Ready to Check Out</Text>
                     <Text style={{ color: '#94a3b8', fontSize: 13, marginBottom: 20, fontWeight: '500', lineHeight: 18 }}>
-                      Review your total, then request checkout — the spot owner confirms you've left, and your payment opens right after.
+                      Review your total, then request checkout. The spot owner will come out, confirm you are leaving and show you a QR code to pay.
                     </Text>
 
                     <View style={{ backgroundColor: 'rgba(255,255,255,0.03)', padding: 18, borderRadius: 24, borderWidth: 1, borderColor: 'rgba(255,255,255,0.06)', marginBottom: 16 }}>
@@ -2448,9 +2527,12 @@ export default function FinderDashboard() {
                         </View>
                       </View>
 
+                      {/* The whole stay is paid here, to the owner, so this
+                          shows the full bill: the booked time, any overstay
+                          already priced into it, and old dues carried over. */}
                       <View style={{ gap: 10 }}>
                         <View style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center' }}>
-                          <Text style={{ color: '#94a3b8', fontSize: 13, fontWeight: '600' }}>Base Price</Text>
+                          <Text style={{ color: '#94a3b8', fontSize: 13, fontWeight: '600' }}>Parking</Text>
                           <Text style={{ color: '#fff', fontSize: 16, fontWeight: '900' }}>₹{Number(bookingDetails?.basePrice || bookingDetails?.totalPrice || 0).toFixed(2)}</Text>
                         </View>
                         {(bookingDetails?.arrears || 0) > 0 && (
@@ -2470,23 +2552,8 @@ export default function FinderDashboard() {
                     <TouchableOpacity
                       activeOpacity={0.9}
                       disabled={isLoading}
-                      style={{ backgroundColor: '#6366f1', paddingVertical: 18, borderRadius: 20, alignItems: 'center', marginBottom: 10 }}
-                      onPress={async () => {
-                        if (!bookingDetails?.id) return;
-                        setIsLoading(true);
-                        try {
-                          Haptics.notificationAsync(Haptics.NotificationFeedbackType.Warning);
-                          const res = await apiClient.post(`/bookings/${bookingDetails.id}/request-checkout`);
-                          if (res.data?.success) {
-                            setBookingDetails(prev => prev ? { ...prev, ...res.data.data } : prev);
-                            setStep('awaiting_owner');
-                          }
-                        } catch (e: any) {
-                          Alert.alert('Checkout Failed', e.response?.data?.message || 'Unable to request checkout.');
-                        } finally {
-                          setIsLoading(false);
-                        }
-                      }}
+                      style={{ backgroundColor: '#6366f1', paddingVertical: 18, borderRadius: 20, alignItems: 'center', marginBottom: 10, opacity: isLoading ? 0.6 : 1 }}
+                      onPress={endSession}
                     >
                       <Text style={{ color: '#fff', fontSize: 16, fontWeight: '900' }}>{isLoading ? 'Sending…' : 'Request Checkout'}</Text>
                     </TouchableOpacity>
@@ -2524,7 +2591,10 @@ export default function FinderDashboard() {
                         if (!bookingDetails?.id) return;
                         try {
                           Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
-                          await apiClient.post(`/bookings/${bookingDetails.id}/request-checkout`);
+                          await apiClient.post(`/bookings/${bookingDetails.id}/request-checkout`, {
+                            lat: userLocation?.lat,
+                            lng: userLocation?.lng,
+                          });
                           Alert.alert('Owner nudged', "We've re-notified the spot owner to confirm your checkout.");
                         } catch (e: any) {
                           Alert.alert('Could not nudge', e.response?.data?.message || 'Please try again.');
